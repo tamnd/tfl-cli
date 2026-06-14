@@ -7,7 +7,7 @@ import (
 )
 
 // These tests are offline: they exercise the URI driver's pure string functions
-// and the host wiring (mint, body, resolve), which need no network. The client's
+// and the host wiring (resolve), which need no network. The client's
 // HTTP behaviour is covered in tfl_test.go.
 
 func TestDomainInfo(t *testing.T) {
@@ -23,11 +23,11 @@ func TestDomainInfo(t *testing.T) {
 	}
 }
 
-func TestClassify(t *testing.T) {
+func TestClassifyLine(t *testing.T) {
 	cases := []struct{ in, typ, id string }{
-		{"wiki/Go", "page", "wiki/Go"},
-		{"/about/", "page", "about"},
-		{"https://" + Host + "/team/contact", "page", "team/contact"},
+		{"jubilee", "line", "jubilee"},
+		{"bakerloo", "line", "bakerloo"},
+		{"elizabeth-line", "line", "elizabeth-line"},
 	}
 	for _, tc := range cases {
 		typ, id, err := Domain{}.Classify(tc.in)
@@ -38,39 +38,78 @@ func TestClassify(t *testing.T) {
 	}
 }
 
-func TestLocate(t *testing.T) {
-	got, err := Domain{}.Locate("page", "wiki/Go")
-	want := "https://" + Host + "/wiki/Go"
+func TestClassifyStop(t *testing.T) {
+	cases := []struct{ in, typ, id string }{
+		{"940GZZLUASL", "stop", "940GZZLUASL"},
+		{"1000034", "stop", "1000034"},
+		{"1000197", "stop", "1000197"},
+	}
+	for _, tc := range cases {
+		typ, id, err := Domain{}.Classify(tc.in)
+		if err != nil || typ != tc.typ || id != tc.id {
+			t.Errorf("Classify(%q) = (%q, %q, %v), want (%q, %q, nil)",
+				tc.in, typ, id, err, tc.typ, tc.id)
+		}
+	}
+}
+
+func TestLocateLine(t *testing.T) {
+	got, err := Domain{}.Locate("line", "jubilee")
+	want := "https://tfl.gov.uk/tube/jubilee"
 	if err != nil || got != want {
 		t.Errorf("Locate = (%q, %v), want (%q, nil)", got, err, want)
 	}
 }
 
-// TestHostWiring mounts the driver in a kit Host (the runtime ant drives) and
-// checks the round trip: a record mints to its URI, its body is readable, and a
-// bare id resolves back to the same URI. The init in domain.go registers the
-// domain, so kit.Open finds it.
+func TestLocateStop(t *testing.T) {
+	got, err := Domain{}.Locate("stop", "940GZZLUASL")
+	want := BaseURL + "/StopPoint/940GZZLUASL"
+	if err != nil || got != want {
+		t.Errorf("Locate = (%q, %v), want (%q, nil)", got, err, want)
+	}
+}
+
+func TestLocateUnknownType(t *testing.T) {
+	_, err := Domain{}.Locate("unknown", "foo")
+	if err == nil {
+		t.Error("Locate with unknown type should return error")
+	}
+}
+
+func TestClassifyEmpty(t *testing.T) {
+	_, _, err := Domain{}.Classify("")
+	if err == nil {
+		t.Error("Classify(\"\") should return error")
+	}
+}
+
+// TestHostWiring mounts the driver in a kit Host and checks that the domain
+// is registered and that Classify+Locate round-trips work via ResolveOn.
 func TestHostWiring(t *testing.T) {
 	h, err := kit.Open()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	p := &Page{ID: "wiki/Go", URL: "https://" + Host + "/wiki/Go", Title: "Go", Body: "Go is a language."}
-	u, err := h.Mint(p)
+	if _, ok := h.Domain("tfl"); !ok {
+		t.Fatal("tfl not mounted on host")
+	}
+
+	// ResolveOn classifies a bare input under the tfl scheme.
+	got, err := h.ResolveOn("tfl", "jubilee")
 	if err != nil {
-		t.Fatalf("Mint: %v", err)
+		t.Fatalf("ResolveOn: %v", err)
 	}
-	if want := "tfl://page/wiki/Go"; u.String() != want {
-		t.Errorf("Mint = %q, want %q", u.String(), want)
-	}
-
-	if body, ok := h.Body(p); !ok || body == "" {
-		t.Errorf("Body = (%q, %v), want non-empty", body, ok)
+	if got.String() != "tfl://line/jubilee" {
+		t.Errorf("ResolveOn = %q, want tfl://line/jubilee", got.String())
 	}
 
-	got, err := h.ResolveOn("tfl", "about")
-	if err != nil || got.String() != "tfl://page/about" {
-		t.Errorf("ResolveOn = (%q, %v), want tfl://page/about", got.String(), err)
+	// A NaPTAN stop ID should resolve to a stop URI.
+	got2, err := h.ResolveOn("tfl", "940GZZLUASL")
+	if err != nil {
+		t.Fatalf("ResolveOn stop: %v", err)
+	}
+	if got2.String() != "tfl://stop/940GZZLUASL" {
+		t.Errorf("ResolveOn stop = %q, want tfl://stop/940GZZLUASL", got2.String())
 	}
 }

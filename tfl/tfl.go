@@ -1,35 +1,31 @@
 // Package tfl is the library behind the tfl command line:
-// the HTTP client, request shaping, and the typed data models for tfl.
+// the HTTP client, request shaping, and the typed data models for the
+// Transport for London Unified API (api.tfl.gov.uk).
 //
 // The Client here is the spine every command shares. It sets a real
 // User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// transient failures (429 and 5xx) that any public API throws under load.
 package tfl
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"strings"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to tfl. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "tfl/dev (+https://github.com/tamnd/tfl-cli)"
+// DefaultUserAgent identifies the client to TfL.
+const DefaultUserAgent = "tfl-cli/dev (+https://github.com/tamnd/tfl-cli)"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at tfl.com; change it once you
-// know the real endpoints you want to read.
-const Host = "tfl.com"
+// Host is the TfL Unified API host.
+const Host = "api.tfl.gov.uk"
 
 // BaseURL is the root every request is built from.
 const BaseURL = "https://" + Host
 
-// Client talks to tfl over HTTP.
+// Client talks to api.tfl.gov.uk over HTTP.
 type Client struct {
 	HTTP      *http.Client
 	UserAgent string
@@ -52,8 +48,7 @@ func NewClient() *Client {
 }
 
 // Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
+// to the client's settings.
 func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= c.Retries; attempt++ {
@@ -83,6 +78,7 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 		return nil, false, err
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -123,78 +119,207 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on tfl.com. It is a stand-in for the typed records you
-// will model from the real tfl endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `tfl cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
+// --- Output types ---
+
+// LineStatus is one tube/bus/rail line with its current service status.
+type LineStatus struct {
+	ID         string `json:"id"          kit:"id"`
+	Name       string `json:"name"`
+	Mode       string `json:"mode"`
+	Severity   int    `json:"severity"`
+	StatusDesc string `json:"status"`
+	Reason     string `json:"reason"`
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
+// Disruption is an active service disruption on the TfL network.
+type Disruption struct {
+	Category    string `json:"category"     kit:"id"`
+	Type        string `json:"type"`
+	Description string `json:"description"`
+	CreatedTime string `json:"created_time"`
+	ClosureText string `json:"closure_text"`
+}
+
+// Journey is one journey option returned by the journey planner.
+type Journey struct {
+	Duration int    `json:"duration_min" kit:"id"`
+	Legs     int    `json:"legs"`
+	Fare     string `json:"fare"`
+}
+
+// AirQuality is the London air quality data.
+type AirQuality struct {
+	UpdatePeriod    string        `json:"update_period" kit:"id"`
+	UpdateFreq      string        `json:"update_freq"`
+	ForecastURL     string        `json:"forecast_url"`
+	CurrentForecast []AirForecast `json:"current_forecast"`
+}
+
+// AirForecast is one period's air quality forecast.
+type AirForecast struct {
+	Period          string `json:"period"`
+	ForecastType    string `json:"forecast_type"`
+	ForecastBand    string `json:"forecast_band"`
+	ForecastSummary string `json:"forecast_summary"`
+}
+
+// --- wire types (unexported, match TfL API JSON) ---
+
+type wireLineStatus struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	ModeName    string `json:"modeName"`
+	LineStatuses []struct {
+		StatusSeverity            int    `json:"statusSeverity"`
+		StatusSeverityDescription string `json:"statusSeverityDescription"`
+		Reason                    string `json:"reason"`
+	} `json:"lineStatuses"`
+}
+
+type wireDisruption struct {
+	Category    string `json:"category"`
+	Type        string `json:"type"`
+	Description string `json:"description"`
+	Created     string `json:"created"`
+	ClosureText string `json:"closureText"`
+}
+
+type wireJourneyResult struct {
+	Journeys []struct {
+		Duration int `json:"duration"`
+		Legs     []struct {
+			Mode struct {
+				Name string `json:"name"`
+			} `json:"mode"`
+		} `json:"legs"`
+		Fare *struct {
+			TotalCost int `json:"totalCost"`
+		} `json:"fare"`
+	} `json:"journeys"`
+}
+
+type wireAirQuality struct {
+	UpdatePeriod    string `json:"updatePeriod"`
+	UpdateFreq      string `json:"updateFreq"`
+	ForecastURL     string `json:"forecastURL"`
+	CurrentForecast []struct {
+		Period          string `json:"period"`
+		ForecastType    string `json:"forecastType"`
+		ForecastBand    string `json:"forecastBand"`
+		ForecastSummary string `json:"forecastSummary"`
+	} `json:"currentForecast"`
+}
+
+// --- API methods ---
+
+// GetLineStatus fetches line statuses for the given mode.
+// mode can be "tube", "bus", "dlr", "overground", "elizabeth-line", or "all".
+func (c *Client) GetLineStatus(ctx context.Context, mode string) ([]*LineStatus, error) {
+	modeParam := mode
+	if mode == "all" {
+		modeParam = "bus,tube,dlr,overground,elizabeth-line"
+	}
+	url := BaseURL + "/line/mode/" + modeParam + "/status"
 	body, err := c.Get(ctx, url)
 	if err != nil {
 		return nil, err
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
-}
-
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
+	var wire []wireLineStatus
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return nil, fmt.Errorf("decode line status: %w", err)
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
+	out := make([]*LineStatus, 0, len(wire))
+	for _, w := range wire {
+		ls := &LineStatus{
+			ID:   w.ID,
+			Name: w.Name,
+			Mode: w.ModeName,
 		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
+		if len(w.LineStatuses) > 0 {
+			ls.Severity = w.LineStatuses[0].StatusSeverity
+			ls.StatusDesc = w.LineStatuses[0].StatusSeverityDescription
+			ls.Reason = w.LineStatuses[0].Reason
 		}
+		out = append(out, ls)
 	}
 	return out, nil
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
+// GetDisruptions fetches active disruptions for the given mode.
+func (c *Client) GetDisruptions(ctx context.Context, mode string) ([]*Disruption, error) {
+	url := BaseURL + "/line/" + mode + "/disruption"
+	body, err := c.Get(ctx, url)
+	if err != nil {
+		return nil, err
 	}
-	return out
+	var wire []wireDisruption
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return nil, fmt.Errorf("decode disruptions: %w", err)
+	}
+	out := make([]*Disruption, 0, len(wire))
+	for _, w := range wire {
+		out = append(out, &Disruption{
+			Category:    w.Category,
+			Type:        w.Type,
+			Description: w.Description,
+			CreatedTime: w.Created,
+			ClosureText: w.ClosureText,
+		})
+	}
+	return out, nil
 }
 
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
+// GetJourneys fetches journey options between two points.
+func (c *Client) GetJourneys(ctx context.Context, from, to, mode string) ([]*Journey, error) {
+	url := fmt.Sprintf("%s/Journey/JourneyResults/%s/to/%s?mode=%s&timeIs=Departing",
+		BaseURL, from, to, mode)
+	body, err := c.Get(ctx, url)
+	if err != nil {
+		return nil, err
 	}
-	return s
+	var wire wireJourneyResult
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return nil, fmt.Errorf("decode journey: %w", err)
+	}
+	out := make([]*Journey, 0, len(wire.Journeys))
+	for _, j := range wire.Journeys {
+		fare := ""
+		if j.Fare != nil && j.Fare.TotalCost > 0 {
+			pence := j.Fare.TotalCost
+			fare = fmt.Sprintf("£%d.%02d", pence/100, pence%100)
+		}
+		out = append(out, &Journey{
+			Duration: j.Duration,
+			Legs:     len(j.Legs),
+			Fare:     fare,
+		})
+	}
+	return out, nil
+}
+
+// GetAirQuality fetches the London air quality data.
+func (c *Client) GetAirQuality(ctx context.Context) (*AirQuality, error) {
+	url := BaseURL + "/AirQuality"
+	body, err := c.Get(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	var wire wireAirQuality
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return nil, fmt.Errorf("decode air quality: %w", err)
+	}
+	aq := &AirQuality{
+		UpdatePeriod: wire.UpdatePeriod,
+		UpdateFreq:   wire.UpdateFreq,
+		ForecastURL:  wire.ForecastURL,
+	}
+	for _, f := range wire.CurrentForecast {
+		aq.CurrentForecast = append(aq.CurrentForecast, AirForecast{
+			Period:          f.Period,
+			ForecastType:    f.ForecastType,
+			ForecastBand:    f.ForecastBand,
+			ForecastSummary: f.ForecastSummary,
+		})
+	}
+	return aq, nil
 }
